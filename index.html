@@ -452,6 +452,9 @@
             <button data-rail="starred" class="star-tab rounded-full px-3 py-1.5 text-sm font-medium">All starred</button>
             <button data-rail="orange" class="star-tab rounded-full px-3 py-1.5 text-sm font-medium"><i class="ph-fill ph-star" style="color:#f97316"></i> Orange</button>
           </div>
+          <button id="starSimilarBtn" class="hidden shrink-0 items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-700 hover:bg-blue-100" title="Make similar practice questions for every starred question and attach them under it">
+            <i class="ph ph-shuffle"></i><span>Similar for all</span>
+          </button>
           <button id="unstarAllBtn" class="hidden shrink-0 items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-4 py-2 text-sm font-medium text-amber-800 hover:bg-amber-100" title="Remove the star from every question in this list">
             <i class="ph ph-star-half"></i><span id="unstarAllLabel">Unstar all</span>
           </button>
@@ -1919,15 +1922,27 @@ const CLASS_SCOPED = ['starred', 'orange', 'test', 'undone'];
 function scopeClass() {
   return CLASS_SCOPED.includes(state.filter.type) ? activeClass() : '';
 }
+/** An added similar question whose original (or its original) is starred — it shows with it in Starred. */
+function underStarred(q, orange) {
+  const byId = underStarred.cache && underStarred.cacheFor === state.questions ? underStarred.cache : new Map(state.questions.map((x) => [x.id, x]));
+  underStarred.cache = byId; underStarred.cacheFor = state.questions;
+  let p = q.parentId ? byId.get(q.parentId) : null;
+  for (let i = 0; p && i < 20; i++) {
+    if (orange ? isOrange(p) : p.starred) return true;
+    p = p.parentId ? byId.get(p.parentId) : null;
+  }
+  return false;
+}
 function visibleQuestions() {
+  underStarred.cache = null;   // questions may have changed
   const f = state.filter;
   const term = state.search.trim().toLowerCase();
   const cls = scopeClass();
   const list = state.questions
     .filter((q) => {
       if (cls && q.path[0] !== cls) return false;
-      if (f.type === 'starred' && !q.starred) return false;
-      if (f.type === 'orange' && !isOrange(q)) return false;
+      if (f.type === 'starred' && !q.starred && !underStarred(q, false)) return false;
+      if (f.type === 'orange' && !isOrange(q) && !underStarred(q, true)) return false;
       if (f.type === 'undone' && q.doneCount > 0) return false;
       if (f.type === 'test' && !q.onTest) return false;
       if (f.type === 'folder' && !isWithin(q.path, f.path)) return false;
@@ -2260,7 +2275,12 @@ function renderMain() {
   $('#unstarAllBtn').classList.toggle('hidden', !showUnstar);
   $('#unstarAllBtn').classList.toggle('flex', showUnstar);
   if (showUnstar) $('#unstarAllLabel').textContent = state.search ? `Unstar these ${list.length}` : f.type === 'orange' ? 'Unstar all orange' : 'Unstar all';
-  $('#viewCount').textContent = state.search ? `${plural(list.length, 'match')} for “${state.search}”` : plural(list.length, 'question');
+  const attached = starView ? list.filter((q) => !(f.type === 'orange' ? isOrange(q) : q.starred)).length : 0;
+  $('#viewCount').textContent = state.search ? `${plural(list.length, 'match')} for “${state.search}”`
+    : attached ? `${plural(list.length - attached, 'starred question')} · ${attached} similar attached` : plural(list.length, 'question');
+  const showStarSim = starView && list.length - attached > 0;
+  $('#starSimilarBtn').classList.toggle('hidden', !showStarSim);
+  $('#starSimilarBtn').classList.toggle('flex', showStarSim);
 
   // Empty state
   const empty = list.length === 0;
@@ -2388,6 +2408,7 @@ function cardHtml(q) {
       <nav class="flex min-w-0 flex-1 flex-wrap items-center gap-1" aria-label="Folder">
         ${q.path.map((seg, i) => `${i ? '<i class="ph ph-caret-right text-[10px] text-slate-300"></i>' : ''}<button data-action="goto-folder" data-depth="${i + 1}"
           class="max-w-full truncate rounded-md px-2 py-0.5 text-xs font-medium ${i === 0 ? 'bg-blue-50 text-blue-700 hover:bg-blue-100' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">${escapeHtml(seg)}</button>`).join('')}
+        ${q.parentId && ui.cardDepth?.get(q.id) ? `<span class="ml-1 inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-0.5 text-xs font-medium text-sky-700" title="A similar question made from the one above"><i class="ph ph-shuffle"></i>Similar${['starred', 'orange'].includes(state.filter.type) && !q.starred ? ' · from the starred one above' : ''}</span>` : ''}
         ${isClassQ(q) ? `<span class="ml-1 inline-flex max-w-full items-center gap-1 truncate rounded-md bg-violet-50 px-2 py-0.5 text-xs font-medium text-violet-700" title="Everyone sees this question"><i class="ph ph-users-three"></i>${ownsShared(q) ? 'Shared by you' : q.createdByName ? `Shared by ${escapeHtml(q.createdByName)}` : 'Shared'}</span>` : ''}
       </nav>
       <div class="-mr-1.5 -mt-1.5 flex shrink-0 items-center">
@@ -2987,20 +3008,24 @@ async function batchAiFlow(path, kind) {
     buttons: [{ label: kind === 'similar' ? 'Make them all' : 'Generate all', value: 'ok' }]
   });
   if (!ok) return;
-  Object.assign(solveAllJob, { kind, running: true, stop: false, total: qs.length, done: 0, failed: 0, active: new Set(), label: name, lastError: '', finished: false });
+  await runBatchJob({ kind, ids: qs.map((q) => q.id), label: name, has: K.has, run: K.run, doneMsg: K.done });
+}
+/** Work through a list of questions with Gemini, two at a time, with the progress panel in the corner. */
+async function runBatchJob({ kind, ids, label, has, run, doneMsg }) {
+  Object.assign(solveAllJob, { kind, running: true, stop: false, total: ids.length, done: 0, failed: 0, active: new Set(), label, lastError: '', finished: false });
   if (!solveTicker) solveTicker = setInterval(tickSolveProgress, 200);
   renderSolveAll();
-  const queue = qs.map((q) => q.id);
+  const queue = ids.slice();
   let failsInRow = 0;
   const worker = async () => {
     while (queue.length && !solveAllJob.stop) {
       const id = queue.shift();
       const q = state.questions.find((x) => x.id === id);
-      if (!q || K.has(q)) { solveAllJob.done++; continue; }   // deleted, or done meanwhile
+      if (!q || has(q)) { solveAllJob.done++; continue; }   // deleted, or done meanwhile
       solveAllJob.active.add(id);
       renderSolveAll();
       try {
-        await K.run(id);
+        await run(id);
         failsInRow = 0;
       } catch (err) {
         if (err.name === 'AbortError') break;
@@ -3023,8 +3048,55 @@ async function batchAiFlow(path, kind) {
   renderSolveAll();
   const made = solveAllJob.done - solveAllJob.failed;
   if (failsInRow >= 3) toast(`Stopped: ${solveAllJob.lastError}`, 'error', { duration: 9000 });
-  else if (!stoppedByUser && !solveAllJob.failed) toast(K.done.replace('{n}', made), 'success');
+  else if (!stoppedByUser && !solveAllJob.failed) toast(doneMsg.replace('{n}', made), 'success');
   renderAll();
+}
+
+/* ----- Starred: similar questions for every starred question, attached right under it ----- */
+const hasAttachedSimilar = (q) => !!q.similar?.length && q.similar.every((v) => v.added);
+/** Add every similar question of `id` that isn't in the bank yet, under the original (not starred). */
+function attachAllSimilar(id) {
+  const q = state.questions.find((x) => x.id === id);
+  if (!q?.similar?.length) return 0;
+  let n = 0;
+  q.similar.forEach((v) => {
+    if (v.added) return;
+    const nq = makeQuestion({ path: [...q.path], text: v.question });
+    nq.parentId = q.id;
+    if (v.difficulty) nq.difficulty = v.difficulty;
+    state.questions.push(nq);
+    v.added = true;
+    n++;
+  });
+  if (n) { xpForAdding(n); saveQuestions(); }
+  return n;
+}
+async function starredSimilarFlow() {
+  if (solveAllJob.running) { toast('Gemini is already working through a list. Watch the bar in the corner.', 'info'); return; }
+  const starred = visibleQuestions().filter((q) => q.starred);
+  const todo = starred.filter((q) => !hasAttachedSimilar(q));
+  if (!starred.length) return;
+  if (!todo.length) { toast('Every starred question here already has its similar questions attached.', 'success'); return; }
+  const needAi = todo.filter((q) => !q.similar?.length);
+  if (needAi.length && !requireKey()) return;
+  const mins = Math.max(1, Math.round((needAi.length * aiEstimateMs('similar')) / 2 / 60000));
+  const ok = await showDialog({
+    title: `Make similar questions for ${plural(todo.length, 'starred question')}?`,
+    body: `${needAi.length ? `Gemini will make 3 practice questions for each starred question that doesn’t have them yet (${needAi.length}, about ${mins} minute${mins === 1 ? '' : 's'}). ` : ''}They’re attached right under the starred question they came from, so they show up here in Starred without being starred themselves.`,
+    buttons: [{ label: needAi.length ? 'Make and attach' : 'Attach them', value: 'ok' }]
+  });
+  if (!ok) return;
+  // Ones that already have similar questions just get them attached, no Gemini needed.
+  todo.filter((q) => q.similar?.length).forEach((q) => attachAllSimilar(q.id));
+  if (!needAi.length) { renderAll(); toast('Attached under your starred questions.', 'success'); return; }
+  await runBatchJob({
+    kind: 'similar',
+    ids: needAi.map((q) => q.id),
+    label: 'Starred questions',
+    has: hasAttachedSimilar,
+    run: async (id) => { await generateSimilar(id, { quiet: true }); attachAllSimilar(id); if (['starred', 'orange'].includes(state.filter.type)) renderMain(); },
+    doneMsg: 'Similar questions are attached under your {n} starred questions.'
+  });
 }
 function renderSolveAll() {
   let el = document.getElementById('solveAllPanel');
@@ -8952,6 +9024,7 @@ function bindEvents() {
   // Sharing
   $('#openShareBtn').addEventListener('click', openShareModal);
   $('#unstarAllBtn').addEventListener('click', unstarAll);
+  $('#starSimilarBtn').addEventListener('click', starredSimilarFlow);
   $('#shareDownloadBtn').addEventListener('click', downloadShareFile);
 
   // Zoom view
