@@ -3745,7 +3745,49 @@ function undoToast(message, snap) {
  * Move a folder (with everything inside it) so it lives at `to`.
  * Used for rename, move and merge: if `to` already exists, contents merge.
  */
+/* ----- Class folder renames reach every device -----
+   When the developer renames or moves a class folder, the change is written to the class
+   settings. Every device applies it to anything of its own still at the old place (your private
+   questions and empty folders), so the old name doesn't come back as a separate folder. */
+const PENDING_RENAMES_KEY = 'acqb.pendingRenames.v1';
+const APPLIED_RENAMES_KEY = 'acqb.appliedRenames.v1';
+const renameId = (r) => `${r.at}|${pathKey(r.from)}`;
+function loadPendingRenames() {
+  try { const a = JSON.parse(localStorage.getItem(PENDING_RENAMES_KEY) || '[]'); return Array.isArray(a) ? a : []; } catch { return []; }
+}
+function savePendingRenames(a) { try { localStorage.setItem(PENDING_RENAMES_KEY, JSON.stringify(a)); } catch { /* ignore */ } }
+function loadAppliedRenames() {
+  try { const o = JSON.parse(localStorage.getItem(APPLIED_RENAMES_KEY) || 'null'); return o && o.cls === cloud.className && Array.isArray(o.ids) ? new Set(o.ids) : null; } catch { return null; }
+}
+function saveAppliedRenames(set) {
+  try { localStorage.setItem(APPLIED_RENAMES_KEY, JSON.stringify({ cls: cloud.className, ids: [...set].slice(-400) })); } catch { /* ignore */ }
+}
+function recordClassRename(from, to) {
+  const r = { from: from.slice(), to: to.slice(), at: Date.now() };
+  const pend = loadPendingRenames(); pend.push(r); savePendingRenames(pend);
+  const applied = loadAppliedRenames() || new Set(); applied.add(renameId(r)); saveAppliedRenames(applied);
+}
+/** Apply the developer's renames this device hasn't seen yet. A brand-new device starts up to date. */
+function applyClassRenames(renames) {
+  if (!Array.isArray(renames) || !renames.length) return 0;
+  let applied = loadAppliedRenames();
+  if (!applied) { saveAppliedRenames(new Set(renames.map(renameId))); return 0; }
+  let n = 0;
+  for (const r of [...renames].sort((a, b) => a.at - b.at)) {
+    if (!r || !Array.isArray(r.from) || !Array.isArray(r.to) || applied.has(renameId(r))) continue;
+    applied.add(renameId(r));
+    const has = state.folders.some((f) => isWithin(f, r.from)) || state.questions.some((q) => !isClassQ(q) && isWithin(q.path, r.from));
+    if (!has || samePath(r.from, r.to)) continue;
+    ui.applyingRename = true;
+    try { relocateFolder(r.from, r.to); } finally { ui.applyingRename = false; }
+    n++;
+  }
+  saveAppliedRenames(applied);
+  return n;
+}
+
 function relocateFolder(from, to) {
+  if (!ui.applyingRename && cloud.isAdmin && from.length > 1 && inClassRoot(from) && !samePath(from, to)) recordClassRename(from, to);
   const remap = (p) => (isWithin(p, from) ? [...to, ...p.slice(from.length)] : p);
   const seen = new Set();
   state.folders = state.folders.map(remap).filter((p) => {
@@ -5769,6 +5811,7 @@ function hasUnpushedClassEdits() {
   if (cloud.isAdmin) {
     const folders = state.folders.filter((f) => inClassRoot(f) && f.length > 1).sort((a, b) => pathKey(a).localeCompare(pathKey(b)));
     if (JSON.stringify({ name: cloud.className, folders, order: classFolderOrder() }) !== cloud.settingsSnap) return true;
+    if (loadPendingRenames().length) return true;
   }
   return false;
 }
@@ -5857,6 +5900,10 @@ async function refreshClassNow({ quiet = false, overlays = null } = {}) {
     state.questions = dedupeQuestions([...state.questions.filter((q) => !isClassQ(q) && !classIds.has(q.id)), ...classQs]);
     if (keepPersonal.size || shareSimilar) scheduleCloudSync();
     cloud.classFolders.forEach((f) => ensureFolder(f));
+    let renames = [];
+    try { renames = JSON.parse(sd.renamesJson || '[]'); } catch { renames = []; }
+    cloud.classRenames = Array.isArray(renames) ? renames : [];
+    if (applyClassRenames(cloud.classRenames) && cloud.user) scheduleCloudSync();   // folders the developer renamed
     if (linkOrphanSimilar() + followParents() && cloud.user) scheduleCloudSync();   // similar questions back with their originals
     // Folders the developer moved, renamed or deleted: drop the old empty copy left on this device.
     if (settings.exists && typeof sd.foldersJson === 'string') {
@@ -5933,6 +5980,7 @@ async function onSignedIn(user) {
     localStorage.setItem(CLOUD_UID_KEY, user.uid);
     await refreshClass({ quiet: true, overlays });
     setMarkBaseFromLocal();   // this device now matches the server
+    saveFolderBase(folders.map(pathKey));
     if (extra.length) {
       const res = await showDialog({
         title: 'Add this device’s questions?',
@@ -6062,8 +6110,10 @@ function userSummary() {
    pulls the account: a mark changed only on another device is taken from the server, a mark
    changed here is kept and sent up. Before, the last device to save overwrote everything,
    so marks made on your other device disappeared. */
-const MARK_BASE_KEY = 'acqb.markBase';
-const markFields = (q) => (isClassQ(q) ? OVERLAY_FIELDS : [...OVERLAY_FIELDS, 'onTest']);
+const MARK_BASE_KEY = 'acqb.markBase.v2';
+// Your own questions also merge their folder, wording and similar-question link, so a device that
+// was open before you renamed or moved something can't put the old folder back when it saves.
+const markFields = (q) => (isClassQ(q) ? OVERLAY_FIELDS : [...OVERLAY_FIELDS, 'onTest', 'path', 'text', 'parentId']);
 function marksKey(src, fields = [...OVERLAY_FIELDS, 'onTest']) {
   const o = {};
   for (const k of fields) {
@@ -6109,6 +6159,9 @@ function mergeServerMarks(d) {
     if (b !== undefined ? l !== b : dirtyHere) continue;   // changed on this device: yours goes up next save
     const v = JSON.parse(s);
     for (const k of fields) {
+      if (k === 'path') { if (Array.isArray(v.path) && v.path.length) q.path = v.path.slice(); continue; }
+      if (k === 'text') { if (typeof v.text === 'string') q.text = v.text; continue; }
+      if (k === 'parentId') { if (v.parentId) q.parentId = v.parentId; else delete q.parentId; continue; }
       if (k === 'doneHistory') q[k] = v[k] || [];
       else if (k === 'doneCount') q[k] = v[k] || 0;
       else if (k === 'starred' || k === 'myTest' || k === 'onTest') q[k] = !!v[k];
@@ -6117,6 +6170,18 @@ function mergeServerMarks(d) {
     if (isClassQ(q)) q.onTest = !!q.devTest || !!q.myTest;
     cloud.markBase.set(q.id, s);
     changed++;
+  }
+  // Your own questions deleted on another device go here too (unless you changed them here since).
+  const gone = new Set();
+  for (const q of state.questions) {
+    if (isClassQ(q) || srvPersonal.has(q.id)) continue;
+    const b = cloud.markBase.get(q.id);
+    if (b !== undefined && qMarks(q) === b) gone.add(q.id);
+  }
+  if (gone.size) {
+    state.questions = state.questions.filter((q) => !gone.has(q.id));
+    gone.forEach((id) => { cloud.markBase.delete(id); local.delete(id); });
+    changed += gone.size;
   }
   // Your own questions added on another device show up here too (unless you deleted them here).
   for (const sq of personal) {
@@ -6128,6 +6193,42 @@ function mergeServerMarks(d) {
   saveMarkBase();
   return changed;
 }
+/* Your own folders, merged the same way: a folder renamed, moved or deleted on another device
+   goes away here too, one made there shows up here, and what you changed here is kept. */
+const FOLDER_BASE_KEY = 'acqb.folderBase.v1';
+const personalFolderKeys = () => state.folders.filter((f) => !inClassRoot(f)).map(pathKey);
+function loadFolderBase() {
+  try {
+    const o = JSON.parse(localStorage.getItem(FOLDER_BASE_KEY) || 'null');
+    if (o && o.uid && o.uid === cloud.user?.uid && Array.isArray(o.f)) return new Set(o.f);
+  } catch { /* ignore */ }
+  return null;
+}
+function saveFolderBase(keys) {
+  cloud.folderBase = new Set(keys);
+  try { localStorage.setItem(FOLDER_BASE_KEY, JSON.stringify({ uid: cloud.user?.uid, f: [...cloud.folderBase] })); } catch { /* ignore */ }
+}
+function mergeServerFolders(d) {
+  let srv;
+  try { srv = JSON.parse(d.foldersJson || '[]'); } catch { return 0; }
+  if (!Array.isArray(srv)) return 0;
+  const S = new Set(srv.filter((f) => Array.isArray(f) && f.length).map(pathKey));
+  const L = new Set(personalFolderKeys());
+  if (cloud.folderBase === undefined) cloud.folderBase = loadFolderBase();
+  const B = cloud.folderBase;
+  let result;
+  if (!B) result = localStorage.getItem(CLOUD_DIRTY_KEY) ? new Set([...L, ...S]) : S;
+  else result = new Set([...[...L].filter((k) => !(B.has(k) && !S.has(k))), ...[...S].filter((k) => !B.has(k))]);
+  saveFolderBase(S);
+  const same = result.size === L.size && [...result].every((k) => L.has(k));
+  if (same) return 0;
+  const keep = state.folders.filter((f) => inClassRoot(f));
+  state.folders = keep;
+  [...result].forEach((k) => { try { ensureFolder(JSON.parse(k)); } catch { /* ignore */ } });
+  syncFolders();   // folders that still hold questions stay
+  return 1;
+}
+
 /** Pull this account from the server and merge in what changed on your other devices. */
 async function pullAccount({ render = true } = {}) {
   if (!cloud.user || !cloud.ready || cloud.pulling) return 0;
@@ -6136,7 +6237,7 @@ async function pullAccount({ render = true } = {}) {
     const snap = await cloud.db.doc(`users/${cloud.user.uid}`).get();
     cloud.lastAccountPull = Date.now();
     if (!snap.exists) return 0;
-    const n = mergeServerMarks(snap.data());
+    const n = mergeServerMarks(snap.data()) + mergeServerFolders(snap.data());
     if (n) {
       saveQuestions({ local: true });
       if (render) { renderAll(); if (ui.zoomId) { const q = state.questions.find((x) => x.id === ui.zoomId); if (q) renderZoomStar(q); } }
@@ -6175,9 +6276,11 @@ async function pushToCloud(immediate = false) {
     const size = data.questionsJson.length + data.classProgressJson.length + data.progressJson.length;
     if (size > 950000) throw Object.assign(new Error('Your saved questions are too large for one account (about 1 MB). Delete some AI solutions or graphs you no longer need.'), { code: 'too-big' });
     const sentMarks = state.questions.map((q) => [q.id, qMarks(q)]);
+    const sentFolders = personalFolderKeys();
     await cloud.db.doc(`users/${cloud.user.uid}`).set(data, { merge: true });
     cloud.markBase = new Map(sentMarks);
     saveMarkBase();
+    saveFolderBase(sentFolders);
     await pushClassChanges();
     if (!cloud.again) { try { localStorage.removeItem(CLOUD_DIRTY_KEY); } catch { /* ignore */ } }
     setCloudStatus('saved');
@@ -6223,10 +6326,15 @@ async function pushClassChanges() {
   const folders = state.folders.filter((f) => inClassRoot(f) && f.length > 1).sort((a, b) => pathKey(a).localeCompare(pathKey(b)));
   const order = classFolderOrder();
   const settingsJson = JSON.stringify({ name: cloud.className, folders, order });
-  if (cloud.isAdmin && settingsJson !== cloud.settingsSnap) {
-    await cloud.db.doc('class/settings').set({ name: cloud.className, foldersJson: JSON.stringify(folders), foldersFull: true, orderJson: JSON.stringify(order), updatedAt: Date.now() }, { merge: true });
+  const pending = cloud.isAdmin ? loadPendingRenames() : [];
+  if (cloud.isAdmin && (settingsJson !== cloud.settingsSnap || pending.length)) {
+    const data = { name: cloud.className, foldersJson: JSON.stringify(folders), foldersFull: true, orderJson: JSON.stringify(order), updatedAt: Date.now() };
+    const renames = [...(cloud.classRenames || []), ...pending].slice(-200);
+    if (pending.length) data.renamesJson = JSON.stringify(renames);
+    await cloud.db.doc('class/settings').set(data, { merge: true });
     cloud.settingsSnap = settingsJson;
     cloud.classFolders = folders;
+    if (pending.length) { cloud.classRenames = renames; savePendingRenames([]); }
   }
   if (writes.length) toast(`Shared with everyone (${plural(writes.length, 'change')}).`, 'success', { duration: 2500 });
 }
